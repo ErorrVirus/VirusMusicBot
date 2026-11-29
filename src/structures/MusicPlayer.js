@@ -38,7 +38,7 @@ class MusicPlayer {
         this.textId = options.textId;
         this.voiceId = options.voiceId;
 
-        this.lock = new AsyncLock(20000);
+        this.lock = new AsyncLock(35000);
         this.state = PlayerState.IDLE;
 
         // Raw Shoukaku Player
@@ -121,46 +121,63 @@ class MusicPlayer {
     }
 
     // ── Stale-event guard ────────────────────────────────────────────────────
-    // IMPORTANT: Lavalink does NOT return userData inside TrackStartEvent,
-    // TrackEndEvent, TrackExceptionEvent, or TrackStuckEvent payloads.
-    // The userData field is only sent in the Lavalink REST *request*;
-    // it is not echoed back in event objects. Therefore we cannot read
-    // data?.track?.userData?.attemptId from events — it will always be
-    // undefined and would make the guard a no-op.
-    //
-    // Instead we use a closure-captured attemptId that is supplied by
-    // _attachPlayerListeners at the time each handler is registered,
-    // and compare it against this.currentAttemptId inside the lock.
-    _isEventForCurrentAttempt(data, capturedAttemptId) {
-        if (this.isDestroyed()) return false;
-        if (!this.currentAttemptId) return false;
+    // Shoukaku v4.3.0 sends playerOptions.track.userData in Rest.updatePlayer()
+    // and emits raw Lavalink v4 WebSocket JSON in Player.onPlayerEvent().
+    // Lavalink v4 echoes track.userData in TrackStartEvent, TrackEndEvent,
+    // TrackExceptionEvent, and TrackStuckEvent. We combine:
+    //   1. track.userData.attemptId (authoritative when echoed by Lavalink)
+    //   2. track.encoded fallback (when userData is absent)
+    //   3. closure-captured attemptId (rejects events queued before a skip/stop)
+    _isEventForCurrentAttempt(data, capturedAttemptId, eventType = 'event') {
+        if (this.isDestroyed()) {
+            logger.warn('MusicPlayer', 'Ignoring Lavalink event: player destroyed', {
+                guildId: this.guildId,
+                eventType,
+                state: this.state
+            });
+            return false;
+        }
+        if (!this.currentAttemptId) {
+            logger.warn('MusicPlayer', 'Ignoring Lavalink event: no active attemptId', {
+                guildId: this.guildId,
+                eventType,
+                state: this.state,
+                capturedAttemptId,
+                eventAttemptId: data?.track?.userData?.attemptId || data?.userData?.attemptId || null
+            });
+            return false;
+        }
 
-        // 1. If Lavalink event returns track.userData.attemptId, check it
+        // 1. If Lavalink event returns track.userData.attemptId, treat it as authoritative
         const eventAttemptId = data?.track?.userData?.attemptId || data?.userData?.attemptId;
-        if (eventAttemptId && eventAttemptId !== this.currentAttemptId) {
-            logger.debug('MusicPlayer', 'Ignoring stale Lavalink event (attemptId mismatch)', {
-                guildId: this.guildId,
-                eventAttemptId,
-                currentAttemptId: this.currentAttemptId
-            });
-            return false;
+        if (eventAttemptId) {
+            if (eventAttemptId !== this.currentAttemptId) {
+                logger.warn('MusicPlayer', 'Ignoring stale Lavalink event (attemptId mismatch)', {
+                    guildId: this.guildId,
+                    eventType,
+                    eventAttemptId,
+                    currentAttemptId: this.currentAttemptId
+                });
+                return false;
+            }
+        } else {
+            // 2. Fallback when userData is absent: reject if encoded track mismatches
+            const eventEncoded = data?.track?.encoded;
+            if (eventEncoded && this.current?.encoded && eventEncoded !== this.current.encoded) {
+                logger.warn('MusicPlayer', 'Ignoring stale Lavalink event (encoded mismatch)', {
+                    guildId: this.guildId,
+                    eventType,
+                    currentAttemptId: this.currentAttemptId
+                });
+                return false;
+            }
         }
 
-        // 2. If track encoded is present and doesn't match current track encoded, it's stale
-        const eventEncoded = data?.track?.encoded;
-        if (eventEncoded && this.current?.encoded && eventEncoded !== this.current.encoded) {
-            logger.debug('MusicPlayer', 'Ignoring stale Lavalink event (encoded mismatch)', {
-                guildId: this.guildId,
-                eventEncoded,
-                currentEncoded: this.current.encoded
-            });
-            return false;
-        }
-
-        // 3. If event was captured before a concurrent transition changed currentAttemptId
+        // 3. Reject events captured before a concurrent transition changed currentAttemptId
         if (capturedAttemptId && capturedAttemptId !== this.currentAttemptId) {
-            logger.debug('MusicPlayer', 'Ignoring stale Lavalink event (captured attemptId mismatch)', {
+            logger.warn('MusicPlayer', 'Ignoring stale Lavalink event (captured attemptId mismatch)', {
                 guildId: this.guildId,
+                eventType,
                 capturedAttemptId,
                 currentAttemptId: this.currentAttemptId
             });
@@ -294,8 +311,13 @@ class MusicPlayer {
         // attempt before the event fires.
         shoukakuPlayer.on('start', (data) => {
             const capturedAttemptId = this.currentAttemptId;
+            logger.debug('MusicPlayer', 'Received Lavalink start event', {
+                guildId: this.guildId,
+                capturedAttemptId,
+                eventAttemptId: data?.track?.userData?.attemptId || null
+            });
             this.lock.runExclusive(this.guildId, async () => {
-                if (!this._isEventForCurrentAttempt(data, capturedAttemptId)) return;
+                if (!this._isEventForCurrentAttempt(data, capturedAttemptId, 'start')) return;
                 this.state = this.isPaused ? PlayerState.PAUSED : PlayerState.PLAYING;
                 this._clearIdleTimer();
                 logger.info('MusicPlayer', 'Track playback started', {
@@ -311,41 +333,70 @@ class MusicPlayer {
 
         shoukakuPlayer.on('end', (data) => {
             const capturedAttemptId = this.currentAttemptId;
-            this.lock.runExclusive(this.guildId, async () => {
-                const reason = data?.reason || 'finished';
-                if (!this._isEventForCurrentAttempt(data, capturedAttemptId)) return;
+            const reason = data?.reason || 'finished';
+            logger.debug('MusicPlayer', 'Received Lavalink end event', {
+                guildId: this.guildId,
+                reason,
+                capturedAttemptId,
+                eventAttemptId: data?.track?.userData?.attemptId || null
+            });
+            const handleEndEvent = async (retriesLeft = 2) => {
+                try {
+                    await this.lock.runExclusive(this.guildId, async () => {
+                        if (!this._isEventForCurrentAttempt(data, capturedAttemptId, 'end')) return;
 
-                const attemptId = this.currentAttemptId;
-                logger.info('MusicPlayer', 'Track ended', {
-                    guildId: this.guildId,
-                    attemptId,
-                    reason
-                });
+                        const attemptId = this.currentAttemptId;
+                        logger.info('MusicPlayer', 'Track ended', {
+                            guildId: this.guildId,
+                            attemptId,
+                            reason
+                        });
 
-                if (reason === 'replaced' || reason === 'stopped' || reason === 'cleanup') {
-                    return;
-                }
+                        if (reason === 'replaced' || reason === 'stopped' || reason === 'cleanup') {
+                            return;
+                        }
 
-                if (reason === 'loadFailed') {
-                    if (this._handledFailureAttempts.has(attemptId)) {
-                        logger.debug('MusicPlayer', 'Skipping duplicate loadFailed after exception', { guildId: this.guildId, attemptId });
-                        return;
+                        if (reason === 'loadFailed') {
+                            if (this._handledFailureAttempts.has(attemptId)) {
+                                logger.debug('MusicPlayer', 'Skipping duplicate loadFailed after exception', { guildId: this.guildId, attemptId });
+                                return;
+                            }
+                            this._markFailureHandled(attemptId);
+                            await this._recoverTrackLocked(attemptId, 'loadFailed');
+                            return;
+                        }
+
+                        // Normal completion ('finished')
+                        this.consecutiveFailures = 0;
+                        await this._advanceQueueLocked();
+                    });
+                } catch (err) {
+                    logger.error('MusicPlayer', 'end listener error', { guildId: this.guildId, err: err.message });
+                    const eventAttemptId = data?.track?.userData?.attemptId;
+                    // If lock acquisition timed out and player is still on this track attempt, retry to prevent permanently lost completion
+                    if (retriesLeft > 0 && !this.isDestroyed() && this.currentAttemptId && (!eventAttemptId || eventAttemptId === this.currentAttemptId)) {
+                        logger.warn('MusicPlayer', 'Retrying end event handling after lock error', {
+                            guildId: this.guildId,
+                            retriesLeft,
+                            attemptId: this.currentAttemptId
+                        });
+                        setTimeout(() => handleEndEvent(retriesLeft - 1), 250).unref?.();
                     }
-                    this._markFailureHandled(attemptId);
-                    await this._recoverTrackLocked(attemptId, 'loadFailed');
-                    return;
                 }
-
-                // Normal completion ('finished')
-                this.consecutiveFailures = 0;
-                await this._advanceQueueLocked();
-            }).catch(err => logger.error('MusicPlayer', 'end listener error', { guildId: this.guildId, err: err.message }));
+            };
+            handleEndEvent();
         });
 
         shoukakuPlayer.on('exception', (data) => {
             const capturedAttemptId = this.currentAttemptId;
+            logger.debug('MusicPlayer', 'Received Lavalink exception event', {
+                guildId: this.guildId,
+                capturedAttemptId,
+                eventAttemptId: data?.track?.userData?.attemptId || null,
+                err: data?.exception?.message
+            });
             this.lock.runExclusive(this.guildId, async () => {
-                if (!this._isEventForCurrentAttempt(data, capturedAttemptId)) return;
+                if (!this._isEventForCurrentAttempt(data, capturedAttemptId, 'exception')) return;
                 const attemptId = this.currentAttemptId;
                 const msg = data?.exception?.message || 'Track exception';
                 logger.warn('MusicPlayer', 'Track exception received', {
@@ -364,8 +415,14 @@ class MusicPlayer {
 
         shoukakuPlayer.on('stuck', (data) => {
             const capturedAttemptId = this.currentAttemptId;
+            logger.debug('MusicPlayer', 'Received Lavalink stuck event', {
+                guildId: this.guildId,
+                capturedAttemptId,
+                eventAttemptId: data?.track?.userData?.attemptId || null,
+                thresholdMs: data?.thresholdMs
+            });
             this.lock.runExclusive(this.guildId, async () => {
-                if (!this._isEventForCurrentAttempt(data, capturedAttemptId)) return;
+                if (!this._isEventForCurrentAttempt(data, capturedAttemptId, 'stuck')) return;
                 const attemptId = this.currentAttemptId;
                 logger.warn('MusicPlayer', 'Track stuck detected', {
                     guildId: this.guildId,
@@ -478,22 +535,32 @@ class MusicPlayer {
 
         if (this.current && (this.current._recoveryAttempts || 0) < MAX_TRACK_RETRIES) {
             this.current._recoveryAttempts = (this.current._recoveryAttempts || 0) + 1;
-            const skipYouTube = /AllClients|login|403|Sign in/i.test(String(reason));
+            const skipYouTube = /AllClients|login|403|Sign in/i.test(String(reason))
+                || (reason === 'stuck' && this.current._recoveryAttempts >= 2);
+            const curPos = Number(this.player?.position || 0);
+            const curLen = Number(this.current?.info?.length || 0);
+            const canResumePos = reason === 'stuck'
+                && this.current?.info?.isSeekable
+                && curPos > 5000
+                && (curLen === 0 || curPos < curLen - 5000);
+            const resumePosition = canResumePos ? curPos : 0;
             logger.info('MusicPlayer', 'Attempting track recovery', {
                 guildId: this.guildId,
                 attemptId,
                 recoveryAttempt: this.current._recoveryAttempts,
                 title: getTrackTitle(this.current),
-                reason
+                reason,
+                skipYouTube,
+                resumePosition
             });
 
             try {
-                const replacement = await this.manager.resolver.resolveUnresolvedTrack(this.current, { skipYouTube });
+                const replacement = await this.manager.resolver.resolveUnresolvedTrack(this.current, { skipYouTube, maxTimeoutMs: 15000 });
                 if (this.isDestroyed()) return;
                 if (replacement && replacement.encoded) {
                     replacement._recoveryAttempts = this.current._recoveryAttempts;
                     this.current = replacement;
-                    await this._startCurrentTrackLocked();
+                    await this._startCurrentTrackLocked({ startPosition: resumePosition });
                     return;
                 }
             } catch (err) {
@@ -559,7 +626,7 @@ class MusicPlayer {
         await this._startCurrentTrackLocked();
     }
 
-    async _startCurrentTrackLocked() {
+    async _startCurrentTrackLocked(options = {}) {
         if (this.isDestroyed() || !this.current || !this.player) return;
         const startEpoch = ++this._lockEpoch;
         this._clearIdleTimer();
@@ -569,7 +636,7 @@ class MusicPlayer {
         if (isUnresolvedTrack(this.current)) {
             const resStart = Date.now();
             try {
-                const resolved = await this.manager.resolver.resolveUnresolvedTrack(this.current);
+                const resolved = await this.manager.resolver.resolveUnresolvedTrack(this.current, { maxTimeoutMs: 15000 });
                 this.lastResolveMs = Date.now() - resStart;
                 if (this.isDestroyed() || startEpoch !== this._lockEpoch) return;
                 if (!resolved || !resolved.encoded) {
@@ -597,7 +664,13 @@ class MusicPlayer {
                     title: getTrackTitle(this.current),
                     err: err.message
                 });
+                this.consecutiveFailures += 1;
                 this.current = null;
+                if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                    this.state = PlayerState.IDLE;
+                    this._scheduleIdleTimerLocked();
+                    return;
+                }
                 await this._advanceQueueLocked();
                 return;
             }
@@ -625,6 +698,10 @@ class MusicPlayer {
             },
             paused: false
         };
+
+        if (options.startPosition && options.startPosition > 0) {
+            playerOptions.position = Math.floor(options.startPosition);
+        }
 
         if (!this._filtersInitialized) {
             playerOptions.volume = this.volume;

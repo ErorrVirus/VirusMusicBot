@@ -16,11 +16,11 @@ const { Client, GatewayIntentBits } = require('discord.js');
 const config = require('./config');
 const logger = require('./utils/logger');
 const MusicManager = require('./structures/MusicManager');
+const { createHeartbeatWriter, HEARTBEAT_FILE } = require('./healthcheck');
 
 config.validate();
 
 let isShuttingDown = false;
-const HEARTBEAT_FILE = process.env.HEALTHCHECK_FILE || path.join(os.tmpdir(), 'virusmusic-health.json');
 
 const client = new Client({
     intents: [
@@ -34,24 +34,19 @@ const client = new Client({
 client.manager = new MusicManager(client);
 require('./handlers/eventHandler')(client);
 
+const writeHeartbeatSnapshot = createHeartbeatWriter({ client, filePath: HEARTBEAT_FILE, logger });
+
 function writeHeartbeat() {
     if (isShuttingDown) return;
-    try {
-        const payload = {
-            ts: Date.now(),
-            discordReady: client.isReady(),
-            lavalinkReady: Boolean(client.manager && client.manager.getIdealNode())
-        };
-        fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify(payload), 'utf8');
-    } catch (_) {
-        // Non-fatal if temp directory is unavailable
-    }
+    writeHeartbeatSnapshot();
 }
 
 const heartbeatTimer = setInterval(writeHeartbeat, 15000);
 if (heartbeatTimer.unref) heartbeatTimer.unref();
 client.once('clientReady', writeHeartbeat);
 client.manager.shoukaku.on('ready', writeHeartbeat);
+client.manager.shoukaku.on('disconnect', writeHeartbeat);
+client.manager.shoukaku.on('close', writeHeartbeat);
 
 async function gracefulShutdown(signal) {
     if (isShuttingDown) return;

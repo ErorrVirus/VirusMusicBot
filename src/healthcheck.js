@@ -6,7 +6,7 @@
  * Reads the heartbeat file written periodically by src/index.js and verifies:
  *   1. Heartbeat file exists and is fresh (< 45s old -> event loop is alive)
  *   2. Discord client is ready (client.isReady())
- *   3. At least one Lavalink node is ready (manager.getIdealNode() != null)
+ *   3. At least one Lavalink node is connected (manager.getActiveNode()?.state === 1)
  */
 
 const fs = require('node:fs');
@@ -15,6 +15,38 @@ const path = require('node:path');
 
 const HEARTBEAT_FILE = process.env.HEALTHCHECK_FILE || path.join(os.tmpdir(), 'virusmusic-health.json');
 const MAX_AGE_MS = Number(process.env.HEALTHCHECK_MAX_AGE_MS || 45000);
+
+function createHeartbeatWriter({ client, filePath = HEARTBEAT_FILE, logger = null, errorRateLimitMs = 60000 } = {}) {
+    let lastErrorLogAt = 0;
+
+    return function writeHeartbeat() {
+        try {
+            const activeNode = client?.manager && typeof client.manager.getActiveNode === 'function'
+                ? client.manager.getActiveNode()
+                : null;
+            const lavalinkReady = Boolean(activeNode && activeNode.state === 1);
+            const payload = {
+                ts: Date.now(),
+                discordReady: Boolean(client && typeof client.isReady === 'function' && client.isReady()),
+                lavalinkReady
+            };
+            const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+            fs.writeFileSync(tmpFile, JSON.stringify(payload), 'utf8');
+            fs.renameSync(tmpFile, filePath);
+            return true;
+        } catch (err) {
+            const now = Date.now();
+            if (logger && now - lastErrorLogAt >= errorRateLimitMs) {
+                lastErrorLogAt = now;
+                logger.error('Healthcheck', 'Failed to write heartbeat file', {
+                    file: filePath,
+                    err: err.message
+                });
+            }
+            return false;
+        }
+    };
+}
 
 function checkHealth(filePath = HEARTBEAT_FILE, maxAgeMs = MAX_AGE_MS) {
     if (!fs.existsSync(filePath)) {
@@ -51,4 +83,4 @@ if (require.main === module) {
     process.exit(0);
 }
 
-module.exports = { checkHealth, HEARTBEAT_FILE };
+module.exports = { checkHealth, createHeartbeatWriter, HEARTBEAT_FILE };

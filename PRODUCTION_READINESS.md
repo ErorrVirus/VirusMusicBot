@@ -13,7 +13,7 @@
 | **discord.js v14.27.0** | ✅ Verified | Installed version confirmed | Gateway connectivity & voice state events |
 | **Lavalink 4.2.2 DAVE transport** | ✅ Verified (version) / ⚠️ Untested live | `compose.yaml` pins `4.2.2`; `MusicPlayer` handles `4017` cleanly | Lavalink 4.2.0+ implements `libdave` / `koe` DAVE E2EE voice transport; live Discord voice handshake requires TrueNAS test |
 | **Node.js v24 LTS** | ✅ Verified | `node:sqlite` built-in available | No npm package needed for SQLite |
-| **AsyncLock + `_lockEpoch` guard** | ✅ Verified | `AsyncLock.js` + `MusicPlayer.js` | `tail` still awaits unfinished `Op1` even if `Op2` times out; `_lockEpoch` aborts superseded async continuations |
+| **AsyncLock + `_lockEpoch` guard** | ✅ Verified (V3.1 Hardened) | `AsyncLock.js` + `MusicPlayer.js` | Mutex strictly preserved across timeouts; queue entry never removed while holder is active; timed-out waiters never execute; tail cleanup only after settled promise chain; bounded JIT network calls |
 | **PlayerState machine** | ✅ Verified | `src/structures/MusicPlayer.js` | 8 states; transitions atomic under AsyncLock |
 | **Stale event filtering** | ✅ Verified | `_isEventForCurrentAttempt(data, capturedAttemptId)` | 3-layer guard: `userData.attemptId` (returned in Lavalink v4 events & passed verbatim by Shoukaku), `track.encoded`, and closure-captured `attemptId` |
 

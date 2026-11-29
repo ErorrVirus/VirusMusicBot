@@ -450,7 +450,7 @@ class TrackResolver {
         // 2. Fallback: Spotify API / embed metadata helper -> lazy unresolved tracks
         const playlistMatch = url.match(SPOTIFY_PLAYLIST);
         if (playlistMatch) {
-            const { name, tracks } = await getPlaylistTracks(playlistMatch[1]);
+            const { name, tracks, incomplete, totalExpected } = await getPlaylistTracks(playlistMatch[1]);
             if (!tracks.length) {
                 throw new Error('Could not load the Spotify playlist. Make sure it is public.');
             }
@@ -462,15 +462,16 @@ class TrackResolver {
             return {
                 type: 'playlist',
                 tracks: capped,
-                totalTracks: tracks.length,
+                totalTracks: totalExpected || tracks.length,
                 truncated: tracks.length > this.maxPlaylistSize,
+                incomplete: Boolean(incomplete),
                 playlistName: name
             };
         }
 
         const albumMatch = url.match(SPOTIFY_ALBUM);
         if (albumMatch) {
-            const { name, tracks } = await getAlbumTracks(albumMatch[1]);
+            const { name, tracks, incomplete, totalExpected } = await getAlbumTracks(albumMatch[1]);
             if (!tracks.length) throw new Error('Could not load the Spotify album.');
             const capped = tracks.slice(0, this.maxPlaylistSize).map(t => createUnresolvedTrack({
                 title: t.name,
@@ -480,8 +481,9 @@ class TrackResolver {
             return {
                 type: 'playlist',
                 tracks: capped,
-                totalTracks: tracks.length,
+                totalTracks: totalExpected || tracks.length,
                 truncated: tracks.length > this.maxPlaylistSize,
+                incomplete: Boolean(incomplete),
                 playlistName: name
             };
         }
@@ -526,12 +528,21 @@ class TrackResolver {
         const artist = getTrackArtist(track);
         const requester = track.requester || null;
         const skipYouTube = Boolean(options.skipYouTube);
+        const maxTimeoutMs = Number(options.maxTimeoutMs || 0);
+        const deadline = maxTimeoutMs > 0 ? Date.now() + maxTimeoutMs : Infinity;
 
         const queries = [];
         if (track.isrc) queries.push(`ytmsearch:"${track.isrc}"`);
         queries.push(...buildSearchQueries(title, artist === 'Unknown Artist' ? '' : artist));
 
         for (const q of queries) {
+            if (Date.now() >= deadline) {
+                logger.warn('TrackResolver', 'JIT track resolution deadline exceeded; aborting remaining queries', {
+                    title,
+                    artist
+                });
+                break;
+            }
             if (skipYouTube && (q.startsWith('ytsearch:') || q.startsWith('ytmsearch:'))) continue;
             try {
                 const res = await this.resolveRaw(q, requester, {

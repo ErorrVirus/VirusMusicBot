@@ -65,8 +65,9 @@ module.exports = {
 
             if (result.type === 'playlist') {
                 const truncNote = (result.truncated || truncated) ? ` *(capped to ${added})*` : '';
+                const partialNote = result.incomplete ? ' *(partial load — Spotify rate-limited or embed fallback)*' : '';
                 return interaction.editReply({
-                    embeds: [successEmbed(`📋 Added **${added}** tracks from **${result.playlistName}**${truncNote} to the queue.`)]
+                    embeds: [successEmbed(`📋 Added **${added}** tracks from **${result.playlistName}**${truncNote}${partialNote} to the queue.`)]
                 });
             }
 

@@ -1,7 +1,8 @@
-# Test Report — VirusMusicPro V3
+﻿# Test Report â€” VirusMusicPro V3.1 Production Updates
 
-**Date**: 2026-11-25  
+**Date**: 2026-11-29
 **Node.js Version Tested**: `v24.16.0` (built-in `node:test` and `node:sqlite`)
+**Overall Status**: âœ… **ALL CHECKS PASSED (60/60 tests, 16 suites, 61 JS files linted)**
 
 ---
 
@@ -9,8 +10,8 @@
 
 | Check | Command | Result | Scope & Conditions |
 | :--- | :--- | :--- | :--- |
-| JS Syntax Check | `npm run lint` (`node scripts/check-syntax.js`) | **PASSED (58 files)** | Verified all `src/`, `tests/`, and `scripts/` JavaScript files |
-| Unit & Integration Suite | `npm test` (`node --test tests/*.test.js`) | **PASSED (37/37 tests, 12 suites)** | Executed locally using mocked Shoukaku/Discord objects, in-memory SQLite (`:memory:`), and in-process Express dispatch |
+| JS Syntax Check | `npm run lint` (`node scripts/check-syntax.js`) | **PASSED (61 files)** | Verified all `src/`, `tests/`, and `scripts/` JavaScript files |
+| Unit & Integration Suite | `npm test` (`node --test tests/*.test.js`) | **PASSED (60/60 tests, 16 suites)** | Executed locally using mocked Shoukaku/Discord objects, in-memory SQLite (`:memory:`), and in-process Express dispatch |
 
 ### Suite Breakdown
 1. **`tests/commands_and_utils.test.js` (7/7 passed)**
@@ -23,7 +24,7 @@
    - `logger.js` redacts passwords, tokens, JWT secrets, and URL query credentials.
 2. **`tests/commands_registry_and_buttons.test.js` (2/2 passed)**
    - Verifies all 28 slash commands load cleanly with valid Discord builder schemas and execute functions.
-   - Verifies 2 rows × 5 buttons (10 controls) and stale session disabling.
+   - Verifies 2 rows Ã— 5 buttons (10 controls) and stale session disabling.
 3. **`tests/dashboard_and_config.test.js` (4/4 passed)**
    - `scrypt` password hashing & timing-safe verification.
    - Graceful dashboard skip when disabled or when `DASHBOARD_JWT_SECRET === DASHBOARD_PASS`.
@@ -43,20 +44,38 @@
    - Intelligent song scoring (official vs unwanted remix/slowed/cover, explicit variant override, `<55s` track acceptance, `/preview/` rejection).
    - Resolving song name, artist, YouTube URL, Spotify track, YouTube playlist, Spotify playlist, artist search, and unavailable URL error propagation.
    - SQLite persistence (`guild_settings`, `saved_queues`, `user_favorites`, `listening_history`, `custom_playlists`).
-6. **`tests/regression_v3.test.js` (12/12 passed)**
+6. **`tests/regression_v3.test.js` (14/14 passed)**
    - Stale event rejection via closure-captured `attemptId`, `track.encoded` match, and `userData.attemptId` (including identical repeated tracks).
    - Genuine track completion acceptance.
    - Stuck event recovery trigger and duplicate exception suppression.
    - Queue loop + autoplay interaction (autoplay strictly suppressed while queue loop is active).
-   - AsyncLock timeout non-blocking recovery and strict serialization (Op2 timing out never allows Op3 to enter before unfinished Op1 completes).
+   - AsyncLock timeout non-blocking recovery and strict serialization.
    - Discord DAVE close code `4017` clean teardown without reconnect loop.
    - Direct HTTP audio URL rejection when `ALLOW_HTTP_STREAMS` is unset.
-   - Dashboard JWT secret minimum length (≥ 32 chars) enforcement.
+   - Dashboard JWT secret minimum length (â‰¥ 32 chars) enforcement.
+7. **`tests/production_bugs_v3_1.test.js` (15/15 passed)**
+   - P0 Heartbeat healthcheck uses `MusicManager.getActiveNode()` (verifies `state === 1`).
+   - Atomic heartbeat file writes with rate-limited error logging.
+   - Heartbeat creation when dashboard is disabled.
+   - Natural queue auto-advance through 3+ queued tracks (with/without autoplay).
+   - Spotify JIT resolution of 3 unresolved playlist tracks.
+   - Identical consecutive track progression with delayed stale event rejection.
+   - Duplicate/delayed `end` event rejection.
+   - Natural completion racing with manual skip advances only once.
+   - Failed track recovery advances to next track without halting queue.
+   - Spotify rate limit (HTTP 429) backoff, retry, deduplication, and in-flight caching.
+   - Spotify embed fallback marked with `incomplete: true`.
+   - TrackStuck recovery preserves seek position, escalates `skipYouTube` on 2nd retry, and bounds retries.
+8. **`tests/asynclock_v3_1.test.js` (6/6 passed)**
+   - Operation A holds lock -> B times out -> C arrives -> C strictly cannot execute until A releases; B never executes.
+   - Maximum concurrent execution for the same guild is strictly 1.
+   - Multiple timed-out waiters do not corrupt queue or allow bypass.
+   - Queue cleanup after successful and failed (`throw`) operations.
+   - Complete queue cleanup after all waiters time out and holder finishes.
+   - Legitimate track completion during slow resolution does not permanently stall playlist progression.
 
 ---
 
-## 2. Checks Not Runnable / Deferred to Live TrueNAS Environment
-- **Docker Compose CLI Validation (`docker compose -f compose.yaml config`)**: Could not run locally on Windows host (`unknown shorthand flag: 'f'` — Docker Compose v2 plugin not active and `.docker/config.json` access blocked in sandbox). Run `docker compose config` directly on TrueNAS SCALE before deployment.
-- **Live Discord Voice & Lavalink Playback**: Not executed because no live Discord bot token, voice channel, or running Lavalink container is available in this workspace.
-- **Live Lyrics (`/lyrics`) & External Network Scraping Fallbacks**: Sandbox has no external internet access; live HTTP calls to `lrclib.net`, YouTube, and Spotify must be verified on TrueNAS.
-- **`npm audit`**: Not run because network access is disabled in the local sandbox.
+## 2. Checks Not Runnable Locally / Deferred to Live TrueNAS Environment
+- **Live Discord Voice & Lavalink Playback**: Not executed locally because no live Discord bot token, live voice channel, or running Lavalink container is available in the local sandbox workspace.
+- **TrueNAS Dockge Deployment**: Deployment is prepared and will be performed by the user.
