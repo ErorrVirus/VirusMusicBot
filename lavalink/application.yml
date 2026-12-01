@@ -87,7 +87,7 @@ lavalink:
       http: false   # Disabled: arbitrary HTTP streams bypass the bot's SSRF guard.
       local: false
     soundcloudFilterOutPreviewTracks: true
-    bufferDurationMs: 400
+    bufferDurationMs: 1000
     frameBufferDurationMs: 5000
     opusEncodingQuality: 8
     resamplingQuality: HIGH

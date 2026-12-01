@@ -21,7 +21,11 @@ module.exports = {
         pass: process.env.DASHBOARD_PASS || '',
         passHash: process.env.DASHBOARD_PASS_HASH || '',
         jwtSecret: process.env.DASHBOARD_JWT_SECRET || '',
-        trustProxy: process.env.TRUST_PROXY === 'true' ? 1 : (process.env.TRUST_PROXY || false),
+        trustProxy: process.env.TRUST_PROXY === 'true'
+            ? 1
+            : (process.env.TRUST_PROXY === 'false'
+                ? false
+                : (process.env.TRUST_PROXY || false)),
         sslCrtPath: process.env.SSL_CRT_PATH || '',
         sslKeyPath: process.env.SSL_KEY_PATH || ''
     },
