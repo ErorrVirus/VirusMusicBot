@@ -18,3 +18,8 @@ Thumbs.db
 
 # Lavalink plugins cache (auto-downloaded)
 lavalink/plugins/
+
+/certs/
+/lavalink/application.yml.backup-*
+*.key
+*.pem

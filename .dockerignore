@@ -10,3 +10,8 @@ logs
 tests
 lavalink/plugins
 *.md
+
+certs/
+*.key
+*.pem
+lavalink/application.yml.backup-*

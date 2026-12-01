@@ -50,3 +50,7 @@
 ## V3.2 — Fast playback startup
 
 See [V3.2 release notes](V3.2_RELEASE.md) for changes, tests and limitations.
+
+## 3.3.0 release candidate
+
+See [V3.3_RELEASE.md](V3.3_RELEASE.md) for changes, validation limits and deployment gates.

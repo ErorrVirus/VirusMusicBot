@@ -4,6 +4,7 @@ WORKDIR /app
 
 # Install production dependencies using lockfile
 COPY package.json package-lock.json ./
+COPY scripts/patch-shoukaku.js ./scripts/patch-shoukaku.js
 RUN npm ci --omit=dev && npm cache clean --force
 
 # Copy application source

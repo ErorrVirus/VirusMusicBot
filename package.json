@@ -1,7 +1,7 @@
 {
   "name": "virusmusicbot-v2",
-  "version": "3.2.0",
-  "description": "VirusMusicPro V3.2 — Production-ready Shoukaku + Lavalink v4 Discord Music Bot",
+  "version": "3.3.0",
+  "description": "VirusMusicPro V3.3 \u2014 Advanced dashboard and recovery",
   "main": "src/index.js",
   "engines": {
     "node": ">=24.0.0"
@@ -10,7 +10,8 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "test": "node --test tests/*.test.js",
-    "lint": "node scripts/check-syntax.js"
+    "lint": "node scripts/check-syntax.js",
+    "postinstall": "node scripts/patch-shoukaku.js"
   },
   "dependencies": {
     "discord.js": "^14.27.0",

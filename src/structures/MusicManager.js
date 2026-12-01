@@ -17,7 +17,8 @@ class MusicManager extends EventEmitter {
         this.metrics = {
             playbackFailures: 0,
             tracksStarted: 0,
-            lavalinkDisconnects: 0
+            lavalinkDisconnects: 0,
+            reconnectAttempts: 0
         };
 
         const nodes = options.nodes || [{
@@ -43,8 +44,27 @@ class MusicManager extends EventEmitter {
         this.resolver = options.resolver || new TrackResolver(this);
         this._npEditTimers = new Map();
 
+        this._nodeDefinitions = nodes;
+        this._shuttingDown = false;
         this._bindShoukakuEvents();
+        if (!options.shoukaku) {
+            this._nodeWatchdog = setInterval(() => this.recoverMissingNodes(), 15000);
+            this._nodeWatchdog.unref();
+        }
         this._bindPlayerManagerEvents();
+    }
+
+    recoverMissingNodes() {
+        if (this._shuttingDown || !this.shoukaku.id) return;
+        for (const definition of this._nodeDefinitions) {
+            if (this.shoukaku.nodes.has(definition.name)) continue;
+            try {
+                this.metrics.reconnectAttempts++;
+                this.shoukaku.addNode(definition);
+            } catch (err) {
+                logger.warn('Lavalink','Node recovery failed',{err:err.message});
+            }
+        }
     }
 
     _bindShoukakuEvents() {
@@ -62,6 +82,7 @@ class MusicManager extends EventEmitter {
             logger.warn('Lavalink', `Node ${name} disconnected`, { movedPlayers: count });
         });
         this.shoukaku.on('reconnecting', (name, left, interval) => {
+            this.metrics.reconnectAttempts++;
             logger.info('Lavalink', `Node ${name} reconnecting`, { reconnectsLeft: left, intervalSec: interval });
         });
     }
@@ -209,6 +230,7 @@ class MusicManager extends EventEmitter {
             playbackFailures: this.metrics.playbackFailures,
             tracksStarted: this.metrics.tracksStarted,
             lavalinkDisconnects: this.metrics.lavalinkDisconnects,
+            reconnectAttempts: this.metrics.reconnectAttempts,
             jvmMemory: stats?.memory || null,
             cpu: stats?.cpu || null,
             frameStats: stats?.frameStats || null,
@@ -217,6 +239,8 @@ class MusicManager extends EventEmitter {
     }
 
     async shutdown() {
+        this._shuttingDown = true;
+        clearInterval(this._nodeWatchdog);
         logger.info('MusicManager', 'Shutting down all active players...');
         for (const timer of this._npEditTimers.values()) clearTimeout(timer);
         this._npEditTimers.clear();

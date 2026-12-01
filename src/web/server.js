@@ -2,7 +2,6 @@ const express = require('express');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const https = require('node:https');
-const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -10,7 +9,10 @@ const os = require('node:os');
 const jwt = require('jsonwebtoken');
 const config = require('../config');
 const logger = require('../utils/logger');
-const { getTrackTitle, getTrackArtist, getTrackUri, getTrackSource } = require('../utils/trackUtils');
+const { getTrackTitle, getTrackArtist, getTrackUri, getTrackSource, getTrackDuration, getTrackArtwork, isTrackSeekable } = require('../utils/trackUtils');
+
+const { PRESET_DEFINITIONS } = require('../services/EqualizerService');
+const version = require('../../package.json').version;
 
 function escapeHtml(str) {
     if (str == null) return '';
@@ -33,6 +35,7 @@ function verifyPassword(inputPassword, storedPlain, storedHash) {
         const parts = storedHash.split(':');
         if (parts.length !== 3) return false;
         const [, salt, hexDigest] = parts;
+        if (!/^[a-f0-9]{128}$/i.test(hexDigest) || !salt) return false;
         const expectedBuf = Buffer.from(hexDigest, 'hex');
         const actualBuf = crypto.scryptSync(candidate, salt, expectedBuf.length);
         if (actualBuf.length !== expectedBuf.length) return false;
@@ -103,7 +106,7 @@ function buildDashboardApp(client, dashCfg = config.dashboard) {
                 scriptSrc: ["'self'"],
                 styleSrc: ["'self'"],
                 fontSrc: ["'self'"],
-                imgSrc: ["'self'", 'data:'],
+                imgSrc: ["'self'", 'data:', 'https:'],
                 connectSrc: ["'self'"],
                 frameAncestors: ["'none'"]
             }
@@ -126,7 +129,7 @@ function buildDashboardApp(client, dashCfg = config.dashboard) {
         legacyHeaders: false
     });
 
-    const isSecureCookie = (req) => hasHttps || req.secure || req.headers['x-forwarded-proto'] === 'https';
+    const isSecureCookie = (req) => hasHttps || req.secure;
 
     const cookieAttrs = (req, maxAgeSec) => {
         const parts = [`Path=/`, `HttpOnly`, `SameSite=Lax`];
@@ -135,6 +138,8 @@ function buildDashboardApp(client, dashCfg = config.dashboard) {
         return parts.join('; ');
     };
 
+    app.use((req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
+    const revoked = new Map();
     const checkAuth = (req, res, next) => {
         const cookies = parseCookies(req);
         const token = cookies.dashboard_token;
@@ -145,7 +150,7 @@ function buildDashboardApp(client, dashCfg = config.dashboard) {
 
         try {
             const decoded = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] });
-            if (decoded && decoded.username === user) {
+            if (decoded && decoded.username === user && !revoked.has(decoded.jti)) {
                 req.dashboardUser = decoded;
                 return next();
             }
@@ -225,6 +230,8 @@ a.song-link:hover { color: var(--accent); text-decoration: underline; }
 `);
     });
 
+    app.get('/dashboard.js', (req, res) => res.sendFile(path.join(__dirname, 'dashboard.js')));
+    app.get('/dashboard.css', (req, res) => res.sendFile(path.join(__dirname, 'dashboard.css')));
     app.get('/script.js', (req, res) => {
         res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
         res.send(`
@@ -298,7 +305,7 @@ document.addEventListener('DOMContentLoaded', () => {
   <div class="login-wrap">
     <div class="login-card">
       <div class="logo-circle"><img src="/logo.jpg" alt="Bot Logo"></div>
-      <h1 class="brand-title">VirusMusicPro V3</h1>
+      <h1 class="brand-title">VirusMusicPro ${version}</h1>
       <p class="brand-sub">Sign in to control dashboard</p>
       ${errorAlert}
       <form class="login-form" method="POST" action="/login">
@@ -338,9 +345,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (usernameOk && passwordOk) {
             const jti = crypto.randomBytes(12).toString('hex');
-            const token = jwt.sign({ username, jti }, jwtSecret, { algorithm: 'HS256', expiresIn: '7d' });
+            const token = jwt.sign({ username, jti }, jwtSecret, { algorithm: 'HS256', expiresIn: '12h' });
             res.setHeader('Set-Cookie', [
-                `dashboard_token=${encodeURIComponent(token)}; ${cookieAttrs(req, 7 * 24 * 3600)}`,
+                `dashboard_token=${encodeURIComponent(token)}; ${cookieAttrs(req, 12 * 3600)}`,
                 `dashboard_login_csrf=; ${cookieAttrs(req, 0)}`
             ]);
             return res.redirect('/');
@@ -349,11 +356,16 @@ document.addEventListener('DOMContentLoaded', () => {
         return res.redirect('/login?error=' + encodeURIComponent('Invalid username or password.'));
     });
 
-    app.get('/logout', (req, res) => {
+    app.post('/logout', checkAuth, (req, res) => {
+        if (!verifyCsrfToken(req.body?._csrf, jwtSecret, req.dashboardUser.jti)) return res.sendStatus(403);
+        for (const [id, expiry] of revoked) if (expiry <= Date.now()) revoked.delete(id);
+        revoked.set(req.dashboardUser.jti, req.dashboardUser.exp * 1000);
         res.setHeader('Set-Cookie', `dashboard_token=; ${cookieAttrs(req, 0)}`);
         res.redirect('/login');
     });
 
+    const trackIds = new WeakMap();
+    function trackId(t) { if (!trackIds.has(t)) trackIds.set(t, crypto.randomUUID()); return trackIds.get(t); }
     function collectStats() {
         const totalServers = client.guilds?.cache?.size || 0;
         const botStartTime = Date.now() - (client.uptime || 0);
@@ -379,13 +391,21 @@ document.addEventListener('DOMContentLoaded', () => {
                         paused: p.isPaused,
                         voicePing: p.voicePing,
                         volume: p.volume,
-                        preset: p.preset
+                        preset: p.preset, loop: p.loop, autoplay: p.autoplay,
+                        duration: getTrackDuration(p.current), seekable: isTrackSeekable(p.current),
+                        position: p.player?.position || 0, artwork: getTrackArtwork(p.current),
+                        attemptId: p.currentAttemptId,
+                        queue: p.queue.map(t => ({id:trackId(t), title: getTrackTitle(t), artist: getTrackArtist(t), duration: getTrackDuration(t)})),
+                        timings: {voice: p.lastVoiceConnectMs, resolve: p.lastResolveMs, start: p.lastPlayStartMs}
                     });
                 }
             });
         }
 
         return {
+            version, guilds: Array.from(client.guilds?.cache?.entries?.() || [], ([id,g]) => ({id,name:g.name})),
+            memoryBytes: process.memoryUsage().rss, hostMemoryUsed: os.totalmem()-os.freemem(), hostMemoryTotal: os.totalmem(),
+            lavalinkCpu: snap.cpu?.lavalinkLoad ?? null, reconnects: snap.reconnectAttempts ?? 0,
             discordOnline: Boolean(client.user),
             totalServers,
             botStartTime,
@@ -394,7 +414,7 @@ document.addEventListener('DOMContentLoaded', () => {
             cpuLoad1m: loadAvg1m,
             lavalinkConnected: Boolean(snap.lavalinkConnected),
             jvmMemory: snap.jvmMemory ? `${Math.round(snap.jvmMemory.used / 1024 / 1024)} / ${Math.round(snap.jvmMemory.allocated / 1024 / 1024)} MiB` : 'N/A',
-            frameDeficits: snap.frameStats ? `${snap.frameStats.deficit} deficit / ${snap.frameStats.nulled} nulled` : '0',
+            frameDeficits: snap.frameStats ? `${snap.frameStats.deficit} deficit / ${snap.frameStats.nulled} nulled` : 'Unavailable',
             playbackFailures: snap.playbackFailures ?? 0,
             activeStreams: players.filter(p => p.title !== 'Idle').length,
             players
@@ -405,6 +425,7 @@ document.addEventListener('DOMContentLoaded', () => {
         res.json(collectStats());
     });
 
+    const pendingPlays = new Set();
     app.post('/api/control', apiLimiter, checkAuth, async (req, res) => {
         const csrfHeader = req.headers['x-csrf-token'];
         if (!verifyCsrfToken(csrfHeader, jwtSecret, req.dashboardUser.jti)) {
@@ -412,7 +433,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const { guildId, action } = req.body || {};
-        if (!guildId || !/^\d{15,22}$/.test(String(guildId))) {
+        if (typeof guildId !== 'string' || !/^\d{15,22}$/.test(guildId)) {
             return res.status(400).json({ error: 'Invalid guildId' });
         }
 
@@ -421,6 +442,9 @@ document.addEventListener('DOMContentLoaded', () => {
             return res.status(404).json({ error: 'Active player not found for guild' });
         }
 
+        const body = req.body || {};
+        const integer = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
+        const invalid = () => res.status(400).json({error:'Invalid control value'});
         try {
             switch (action) {
                 case 'pause':
@@ -433,9 +457,50 @@ document.addEventListener('DOMContentLoaded', () => {
                 case 'stop':
                     await player.stop();
                     return res.json({ ok: true });
+                case 'volume':
+                    if (!integer(body.value,1,200)) return invalid();
+                    await player.setVolume(body.value); break;
+                case 'seek':
+                    if (!isTrackSeekable(player.current) || !integer(body.value,0,getTrackDuration(player.current)) || body.attemptId !== player.currentAttemptId) return invalid();
+                    if (!(await player.seek(body.value,body.attemptId)).ok) return res.status(409).json({error:'Track changed or unavailable'}); break;
+                case 'loop':
+                    if (!['none','track','queue'].includes(body.value)) return invalid();
+                    await player.setLoop(body.value); break;
+                case 'autoplay':
+                    if (typeof body.value !== 'boolean') return invalid();
+                    await player.setAutoplay(body.value); break;
+                case 'equalizer':
+                    if (typeof body.value !== 'string' || !Object.hasOwn(PRESET_DEFINITIONS, body.value)) return invalid();
+                    await player.setEqualizerPreset(body.value); break;
+                case 'shuffle': await player.shuffleQueue(); break;
+                case 'previous': await player.playPrevious(); break;
+                case 'clear': await player.clearQueue(); break;
+                case 'remove': case 'move': {
+                    if (!integer(body.from,1,player.queue.length) || (action==='move' && !integer(body.to,1,player.queue.length))) return invalid();
+                    const expected = player.queue[body.from-1];
+                    const target = action==='move' ? player.queue[body.to-1] : undefined;
+                    if (body.trackId !== trackId(expected) || (target && body.targetId !== trackId(target))) return res.status(409).json({error:'Queue changed; refresh and retry'});
+                    const result = action==='move' ? await player.moveTrack(body.from,body.to,expected,target) : await player.removeTrack(body.from,expected);
+                    if (!result.ok) return res.status(409).json({error:result.reason});
+                    break;
+                }
+                case 'play': {
+                    if (typeof body.query !== 'string' || !body.query.trim() || body.query.length>500) return invalid();
+                    if (pendingPlays.has(guildId)) return res.status(409).json({error:'Search already in progress'});
+                    pendingPlays.add(guildId);
+                    try {
+                        const generation = player.playRequestGeneration;
+                        const result = await client.manager.resolve(body.query.trim(), {username:'Dashboard'});
+                        if (client.manager.getPlayer(guildId)!==player || player.isDestroyed()) return res.status(409).json({error:'Player changed'});
+                        const added = await player.enqueueTracks(result.tracks || [], {generation});
+                        return res.json({ok:!added.cancelled,...added,incomplete:!!result.incomplete});
+                    } finally { pendingPlays.delete(guildId); }
+                }
                 default:
                     return res.status(400).json({ error: 'Unsupported control action' });
             }
+            client.manager.scheduleNowPlayingRefresh(player);
+            return res.json({ok:true});
         } catch (err) {
             logger.error('Dashboard', 'Control endpoint error', { guildId, action, err });
             return res.status(500).json({ error: 'Internal playback control error' });
@@ -443,96 +508,9 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     app.get('/', checkAuth, (req, res) => {
-        const stats = collectStats();
         const csrfToken = createCsrfToken(jwtSecret, req.dashboardUser.jti);
 
-        const rowsHtml = stats.players.length
-            ? stats.players.map(p => {
-                const safeUri = /^https?:\/\//i.test(p.uri) ? escapeHtml(p.uri) : '';
-                const titleCell = safeUri
-                    ? `<a class="song-link" href="${safeUri}" target="_blank" rel="noopener noreferrer">${escapeHtml(p.title)}</a>`
-                    : escapeHtml(p.title);
-                return `<tr>
-                    <td>${escapeHtml(p.guildName)}</td>
-                    <td>${titleCell}</td>
-                    <td>${escapeHtml(p.artist)}</td>
-                    <td>${escapeHtml(p.source)}</td>
-                    <td>${p.queueSize}</td>
-                    <td>${p.voicePing >= 0 ? `${p.voicePing}ms` : 'N/A'}</td>
-                    <td class="controls-cell">
-                        <button class="btn btn-sm" data-control="pause" data-guild="${escapeHtml(p.guildId)}">${p.paused ? 'Resume' : 'Pause'}</button>
-                        <button class="btn btn-sm" data-control="skip" data-guild="${escapeHtml(p.guildId)}">Skip</button>
-                        <button class="btn btn-sm btn-danger" data-control="stop" data-guild="${escapeHtml(p.guildId)}">Stop</button>
-                    </td>
-                </tr>`;
-            }).join('')
-            : `<tr><td colspan="7">No active players right now.</td></tr>`;
-
-        res.send(`<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="csrf-token" content="${escapeHtml(csrfToken)}">
-  <title>VirusMusicPro V3 — Dashboard</title>
-  <link rel="stylesheet" href="/style.css">
-  <script src="/script.js" defer></script>
-</head>
-<body>
-  <div class="container">
-    <header>
-      <div class="brand-row">
-        <div class="logo-circle"><img src="/logo.jpg" alt="Logo"></div>
-        <div>
-          <h1>VirusMusicPro V3</h1>
-          <p style="color:var(--muted);font-size:0.85rem;">Operations &amp; Audio Telemetry</p>
-        </div>
-      </div>
-      <div class="header-actions">
-        <span class="pill"><span class="dot ${stats.discordOnline ? '' : 'off'}"></span>Discord ${stats.discordOnline ? 'Online' : 'Offline'}</span>
-        <span class="pill"><span class="dot ${stats.lavalinkConnected ? '' : 'off'}"></span>Lavalink ${stats.lavalinkConnected ? 'Ready' : 'Down'}</span>
-        <a href="/logout" class="btn btn-ghost">Log Out</a>
-      </div>
-    </header>
-
-    <div class="grid">
-      <div class="card"><p>Uptime</p><h2 id="uptime-display" data-start="${stats.botStartTime}">...</h2></div>
-      <div class="card"><p>Servers</p><h2>${stats.totalServers}</h2></div>
-      <div class="card"><p>Active Streams</p><h2>${stats.activeStreams}</h2></div>
-      <div class="card"><p>Bot RSS RAM</p><h2>${stats.botMemoryMB} MiB</h2></div>
-      <div class="card"><p>Lavalink JVM</p><h2>${escapeHtml(stats.jvmMemory)}</h2></div>
-      <div class="card"><p>Frame Deficits</p><h2>${escapeHtml(stats.frameDeficits)}</h2></div>
-      <div class="card"><p>Playback Failures</p><h2>${stats.playbackFailures}</h2></div>
-      <div class="card"><p>Host Load (1m)</p><h2>${escapeHtml(stats.cpuLoad1m)}</h2></div>
-    </div>
-
-    <div class="section">
-      <div class="section-head">
-        <h2>🔊 Live Guild Players</h2>
-        <span style="color:var(--muted);font-size:0.82rem;">Host RAM: ${escapeHtml(stats.systemMemory)}</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Server</th>
-              <th>Track</th>
-              <th>Artist</th>
-              <th>Source</th>
-              <th>Queue</th>
-              <th>Voice Ping</th>
-              <th>Controls</th>
-            </tr>
-          </thead>
-          <tbody id="streams-body">
-            ${rowsHtml}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-</body>
-</html>`);
+        res.send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="csrf-token" content="${escapeHtml(csrfToken)}"><title>VirusMusicPro ${version}</title><link rel="stylesheet" href="/dashboard.css"><script defer src="/dashboard.js"></script></head><body><header><img src="/logo.jpg" alt=""/><div><h1>VirusMusicPro</h1><small>Version ${version} · Administration</small></div><form class="logout" method="POST" action="/logout"><input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}"><button>Log out</button></form></header><main><section id="stats" class="stats"></section><section class="panel"><h2>Music player</h2><label>Discord server <select id="guild"></select></label><p id="notice" role="status"></p><div id="player"></div><form id="search"><label>Search or paste a music URL <input id="query" maxlength="500" required></label><button>Play / enqueue</button></form><h2>Queue</h2><div id="queue"></div></section><section class="panel"><h2>Monitoring</h2><p>Session history · sampled every 5 seconds</p><canvas id="graph" width="800" height="180" aria-label="Memory and Lavalink CPU history"></canvas><p id="diagnostics"></p></section></main></body></html>`);
     });
 
     return app;
@@ -563,23 +541,15 @@ function startDashboardServer(client, dashCfg = config.dashboard) {
     const app = buildDashboardApp(client, dashCfg);
     const port = dashCfg.port || 4000;
 
-    if (dashCfg.sslCrtPath && dashCfg.sslKeyPath && fs.existsSync(dashCfg.sslCrtPath) && fs.existsSync(dashCfg.sslKeyPath)) {
-        try {
-            const sslOptions = {
-                key: fs.readFileSync(dashCfg.sslKeyPath),
-                cert: fs.readFileSync(dashCfg.sslCrtPath)
-            };
-            return https.createServer(sslOptions, app).listen(port, () => {
-                logger.info('Dashboard', `Secure dashboard (HTTPS) listening on port ${port}`);
-            });
-        } catch (err) {
-            logger.error('Dashboard', 'HTTPS startup failed; falling back to HTTP', { err: err.message });
-        }
+    try {
+        if (!dashCfg.sslCrtPath || !dashCfg.sslKeyPath) throw new Error('TLS certificate and key required');
+        const server = https.createServer({key:fs.readFileSync(dashCfg.sslKeyPath), cert:fs.readFileSync(dashCfg.sslCrtPath), minVersion:'TLSv1.2'}, app);
+        server.on('error', err => logger.error('Dashboard','HTTPS listener failed',{err:err.message}));
+        return server.listen(port, () => logger.info('Dashboard', `Secure dashboard (HTTPS) listening on port ${port}`));
+    } catch (err) {
+        logger.error('Dashboard','HTTPS startup failed; dashboard disabled',{err:err.message});
+        return null;
     }
-
-    return http.createServer(app).listen(port, () => {
-        logger.info('Dashboard', `Dashboard (HTTP) listening on port ${port}`);
-    });
 }
 
 module.exports = startDashboardServer;

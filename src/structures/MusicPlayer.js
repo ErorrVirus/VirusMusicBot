@@ -865,9 +865,10 @@ class MusicPlayer {
         });
     }
 
-    async seek(positionMs) {
+    async seek(positionMs, expectedAttempt) {
         return this.lock.runExclusive(this.guildId, async () => {
             if (this.isDestroyed() || !this.player || !this.current) return { ok: false, reason: 'Nothing is playing.' };
+            if (expectedAttempt !== undefined && expectedAttempt !== this.currentAttemptId) return {ok:false,reason:'Track changed; retry'};
             await this.player.seekTo(positionMs);
             return { ok: true, position: positionMs };
         });
@@ -961,7 +962,7 @@ class MusicPlayer {
         });
     }
 
-    async moveTrack(fromPos, toPos) {
+    async moveTrack(fromPos, toPos, expected, target) {
         return this.lock.runExclusive(this.guildId, async () => {
             if (this.queue.length === 0) {
                 return { ok: false, reason: 'The queue is currently empty.' };
@@ -975,6 +976,7 @@ class MusicPlayer {
             if (fromPos === toPos) {
                 return { ok: false, reason: 'Source and destination positions are identical.' };
             }
+            if ((expected && this.queue[fromPos-1] !== expected) || (target && this.queue[toPos-1] !== target)) return {ok:false,reason:'Queue changed; retry'};
             const [moved] = this.queue.splice(fromPos - 1, 1);
             this.queue.splice(toPos - 1, 0, moved);
             this._persistQueueSnapshot();
@@ -982,7 +984,7 @@ class MusicPlayer {
         });
     }
 
-    async removeTrack(position) {
+    async removeTrack(position, expected) {
         return this.lock.runExclusive(this.guildId, async () => {
             if (this.queue.length === 0) {
                 return { ok: false, reason: 'The queue is currently empty.' };
@@ -990,6 +992,7 @@ class MusicPlayer {
             if (!Number.isInteger(position) || position < 1 || position > this.queue.length) {
                 return { ok: false, reason: `There are only **${this.queue.length}** track(s) in the queue.` };
             }
+            if (expected && this.queue[position-1] !== expected) return {ok:false,reason:'Queue changed; retry'};
             const [removed] = this.queue.splice(position - 1, 1);
             this._persistQueueSnapshot();
             return { ok: true, track: removed };

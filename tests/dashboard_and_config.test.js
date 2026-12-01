@@ -196,6 +196,32 @@ describe('Dashboard Security, Auth, Config Validation & Healthcheck', () => {
         assert.deepEqual(controlCalls, ['pause']);
     });
 
+    it('V3.3 refuses plaintext fallback and malformed password hashes', () => {
+        assert.equal(startDashboardServer({}, {enabled:true,user:'admin',pass:'test',jwtSecret:'x'.repeat(64)}),null);
+        assert.equal(verifyPassword('anything','','scrypt:salt:zz'),false);
+    });
+    it('V3.3 validates controls, exposes queue metadata, and revokes logout session', async () => {
+        const guildId='947366386127237131', secret='x'.repeat(64), calls=[];
+        const player={guildId,queue:[{title:'Song',artist:'Artist'}],isDestroyed:()=>false,setVolume:async v=>calls.push(v)};
+        const client={guilds:{cache:new Map([[guildId,{name:'Guild'}]])},manager:{players:new Map([[guildId,player]]),getPlayer:()=>player,scheduleNowPlayingRefresh:()=>{}}};
+        const app=buildDashboardApp(client,{user:'admin',pass:'test',jwtSecret:secret,trustProxy:false});
+        const token=jwt.sign({username:'admin',jti:'test-session'},secret,{expiresIn:'1h'});
+        const cookie='dashboard_token='+token;
+        const page=await dispatchExpress(app,{headers:{cookie}});
+        const csrf=page.text.match(/name="csrf-token" content="([^"]+)"/)[1];
+        const headers={cookie,'content-type':'application/json','x-csrf-token':csrf};
+        const send=(action,extra)=>dispatchExpress(app,{method:'POST',url:'/api/control',headers,body:JSON.stringify({guildId,action,...extra})});
+        assert.equal((await send('volume',{value:201})).status,400);
+        assert.equal((await send('volume',{value:55})).status,200);
+        assert.deepEqual(calls,[55]);
+        assert.equal((await send('remove',{from:1,trackId:'stale'})).status,409);
+        const stats=(await dispatchExpress(app,{url:'/api/stats',headers:{cookie}})).json();
+        assert.equal(stats.players[0].queue[0].title,'Song');
+        assert.equal(stats.frameDeficits,'Unavailable');
+        assert.equal((await dispatchExpress(app,{method:'POST',url:'/logout',headers:{cookie,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({_csrf:csrf}).toString()})).status,302);
+        assert.equal((await dispatchExpress(app,{url:'/api/stats',headers:{cookie}})).status,401);
+    });
+
     it('config.validate fails when mandatory Discord or Lavalink env vars are missing', () => {
         const origToken = config.discord.token;
         config.discord.token = '';

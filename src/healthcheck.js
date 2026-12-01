@@ -28,7 +28,8 @@ function createHeartbeatWriter({ client, filePath = HEARTBEAT_FILE, logger = nul
             const payload = {
                 ts: Date.now(),
                 discordReady: Boolean(client && typeof client.isReady === 'function' && client.isReady()),
-                lavalinkReady
+                lavalinkReady,
+                dashboardReady: process.env.DASHBOARD_ENABLED !== 'true' || Boolean(client?.dashboard?.listening)
             };
             const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}`;
             fs.writeFileSync(tmpFile, JSON.stringify(payload), 'utf8');
@@ -68,6 +69,7 @@ function checkHealth(filePath = HEARTBEAT_FILE, maxAgeMs = MAX_AGE_MS) {
         if (!data.lavalinkReady) {
             return { ok: false, reason: 'No ready Lavalink node' };
         }
+        if (data.dashboardReady === false) return {ok:false, reason:'Enabled HTTPS dashboard not listening'};
         return { ok: true, ageMs };
     } catch (err) {
         return { ok: false, reason: `Heartbeat read error: ${err.message}` };
