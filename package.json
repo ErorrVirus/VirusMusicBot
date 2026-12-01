@@ -1,7 +1,7 @@
 {
   "name": "virusmusicbot-v2",
-  "version": "3.0.0",
-  "description": "VirusMusicPro V3 — Production-ready Shoukaku + Lavalink v4 Discord Music Bot",
+  "version": "3.2.0",
+  "description": "VirusMusicPro V3.2 — Production-ready Shoukaku + Lavalink v4 Discord Music Bot",
   "main": "src/index.js",
   "engines": {
     "node": ">=24.0.0"

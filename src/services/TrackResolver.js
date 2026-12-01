@@ -1,7 +1,7 @@
 const logger = require('../utils/logger');
 const { validateExternalUrl } = require('../utils/ssrfGuard');
 const { buildSearchQueries, cleanTitle } = require('../utils/searchCleaner');
-const { getPlaylistTracks, getAlbumTracks, getArtistTracks, getSingleTrack } = require('../utils/spotifyHelper');
+const { apiCoolingDown, getPlaylistTracks, getAlbumTracks, getArtistTracks, getSingleTrack } = require('../utils/spotifyHelper');
 const { getYouTubePlaylistTracks, getYouTubeSingleTrack } = require('../utils/youtubeHelper');
 const { createUnresolvedTrack, getTrackTitle, getTrackArtist, getTrackIdentifier } = require('../utils/trackUtils');
 
@@ -438,7 +438,7 @@ class TrackResolver {
     async _resolveSpotifyUrl(url, requester) {
         // 1. Try LavaSrc native Spotify resolution first if enabled on Lavalink
         try {
-            const res = await this.resolveRaw(url, requester);
+            const res = apiCoolingDown() ? null : await this.resolveRaw(url, requester);
             if (res && res.tracks.length) {
                 // LavaSrc can return a playlist of resolved/lazy tracks directly
                 return res;
@@ -510,11 +510,8 @@ class TrackResolver {
         if (trackMatch) {
             const data = await getSingleTrack(trackMatch[1]);
             if (!data || !data.name) throw new Error('Could not fetch Spotify track metadata.');
-            return this.resolveUnresolvedTrack(createUnresolvedTrack({
-                title: data.name,
-                artist: data.artist,
-                sourceName: 'spotify'
-            }, requester));
+            const track = createUnresolvedTrack({ title: data.name, artist: data.artist, sourceName: 'spotify' }, requester);
+            return { type: 'track', tracks: [track], playlistName: null };
         }
 
         throw new Error('Unsupported or unrecognized Spotify link format.');

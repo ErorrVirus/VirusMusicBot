@@ -387,7 +387,7 @@ describe('P1 Spotify 429, Incomplete Fallback & TrackStuck Recovery (Tests 14-16
         spotifyHelper._resetForTests();
     });
 
-    it('14. respects Retry-After on HTTP 429, retries with backoff, deduplicates concurrent calls, and caches', async () => {
+    it('14. respects Retry-After via cooldown, falls back immediately, deduplicates and briefly caches partial metadata', async () => {
         const waits = [];
         let apiCalls = 0;
 
@@ -395,7 +395,7 @@ describe('P1 Spotify 429, Incomplete Fallback & TrackStuck Recovery (Tests 14-16
             sleepImpl: async (ms) => { waits.push(ms); },
             embedInfo: {
                 getData: async () => ({ name: 'My Playlist' }),
-                getTracks: async () => []
+                getTracks: async () => [{ name: 'Track A' }, { name: 'Track B' }]
             },
             fetchImpl: async (url) => {
                 if (url.includes('open.spotify.com/embed/')) {
@@ -437,16 +437,19 @@ describe('P1 Spotify 429, Incomplete Fallback & TrackStuck Recovery (Tests 14-16
             spotifyHelper.getPlaylistTracks('pl_429')
         ]);
 
-        assert.equal(apiCalls, 2); // 1 initial 429 + 1 retry
-        assert.ok(waits.some(w => w >= 2000 && w <= 2500), `expected ~2s Retry-After wait, got ${JSON.stringify(waits)}`);
+        assert.equal(apiCalls, 1); // No blocking retry
+        assert.deepEqual(waits, []);
         assert.equal(r1.tracks.length, 2);
-        assert.equal(r1.incomplete, false);
+        assert.equal(r1.incomplete, true);
         assert.equal(r2.tracks.length, 2);
 
         // Cached 3rd call makes 0 extra API calls
         const r3 = await spotifyHelper.getPlaylistTracks('pl_429');
-        assert.equal(apiCalls, 2);
+        assert.equal(apiCalls, 1);
         assert.equal(r3.tracks.length, 2);
+        const other = await spotifyHelper.getPlaylistTracks('pl_other');
+        assert.equal(apiCalls, 1);
+        assert.equal(other.incomplete, true);
     });
 
     it('15. marks playlist incomplete=true when 429 forces embed scraper fallback', async () => {

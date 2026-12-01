@@ -65,6 +65,7 @@ class MusicPlayer {
         this.attemptCounter = 0;
         this.currentAttemptId = null;
         this._lockEpoch = 0;
+        this.playRequestGeneration = 0;
         this.sessionId = crypto.randomUUID().slice(0, 12);
         this._handledFailureAttempts = new Set();
         this._recentAutoplayKeys = [];
@@ -262,6 +263,7 @@ class MusicPlayer {
                 this.lastVoiceConnectMs = Date.now() - startedAt;
                 this._attachPlayerListeners(this.player);
                 this.state = PlayerState.IDLE;
+                this._scheduleIdleTimerLocked();
                 logger.info('MusicPlayer', 'Connected to voice channel', {
                     guildId: this.guildId,
                     voiceConnectMs: this.lastVoiceConnectMs
@@ -594,9 +596,9 @@ class MusicPlayer {
         await this._advanceQueueLocked();
     }
 
-    async enqueueTracks(tracks, { playIfIdle = true } = {}) {
+    async enqueueTracks(tracks, { playIfIdle = true, generation } = {}) {
         return this.lock.runExclusive(this.guildId, async () => {
-            if (this.isDestroyed()) return { added: 0, rejected: tracks.length };
+            if (this.isDestroyed() || (generation !== undefined && generation !== this.playRequestGeneration)) return { added: 0, rejected: tracks.length, cancelled: true };
             this._clearIdleTimer();
 
             const available = Math.max(0, this.maxQueueSize - this.queue.length);
@@ -829,6 +831,7 @@ class MusicPlayer {
 
     async stop() {
         return this.lock.runExclusive(this.guildId, async () => {
+            this.playRequestGeneration += 1;
             if (this.isDestroyed()) return;
             this._lockEpoch += 1;
             this._clearIdleTimer();
@@ -950,6 +953,7 @@ class MusicPlayer {
 
     async clearQueue() {
         return this.lock.runExclusive(this.guildId, async () => {
+            this.playRequestGeneration += 1;
             const count = this.queue.length;
             this.queue = [];
             this._persistQueueSnapshot();

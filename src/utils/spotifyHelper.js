@@ -4,11 +4,13 @@ const spotifyUrlInfo = require('spotify-url-info');
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 100;
+const apiCoolingDown = () => Date.now() < _apiCooldownUntil;
 
 let _fetchImpl = (...args) => fetch(...args);
 let _sleepImpl = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-let _embedInfo = spotifyUrlInfo(_fetchImpl);
+let _embedInfo = spotifyUrlInfo((url, options) => fetchWithTimeout(url, options, 8000));
 
+let _apiCooldownUntil = 0;
 let _cachedToken = null;
 let _tokenExpiry = 0;
 let _tokenInFlight = null;
@@ -19,7 +21,7 @@ const _inFlightRequests = new Map();
 function _setTestHooks({ fetchImpl, sleepImpl, embedInfo } = {}) {
     if (fetchImpl) {
         _fetchImpl = fetchImpl;
-        _embedInfo = embedInfo || spotifyUrlInfo(_fetchImpl);
+        _embedInfo = embedInfo || spotifyUrlInfo((url, options) => fetchWithTimeout(url, options, 8000));
     }
     if (sleepImpl) _sleepImpl = sleepImpl;
 }
@@ -27,10 +29,11 @@ function _setTestHooks({ fetchImpl, sleepImpl, embedInfo } = {}) {
 function _resetForTests() {
     _fetchImpl = (...args) => fetch(...args);
     _sleepImpl = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-    _embedInfo = spotifyUrlInfo(_fetchImpl);
+    _embedInfo = spotifyUrlInfo((url, options) => fetchWithTimeout(url, options, 8000));
     _cachedToken = null;
     _tokenExpiry = 0;
     _tokenInFlight = null;
+    _apiCooldownUntil = 0;
     _metadataCache.clear();
     _inFlightRequests.clear();
 }
@@ -47,13 +50,12 @@ function getCachedMetadata(key) {
 
 function setCachedMetadata(key, value) {
     if (!value || !Array.isArray(value.tracks) || value.tracks.length === 0) return;
-    // Do not cache incomplete results for long (or skip caching incomplete playlists)
-    if (value.incomplete) return;
+    // Keep explicitly partial metadata briefly; never promote it to complete.
     if (_metadataCache.size >= MAX_CACHE_ENTRIES) {
         const oldestKey = _metadataCache.keys().next().value;
         _metadataCache.delete(oldestKey);
     }
-    _metadataCache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+    _metadataCache.set(key, { value, expiresAt: Date.now() + (value.incomplete ? 30000 : CACHE_TTL_MS) });
 }
 
 function dedupeRequest(key, fn) {
@@ -165,11 +167,13 @@ async function getSpotifyToken(seedId, type = 'playlist', { forceRefresh = false
  * exponential backoff + jitter for 429/5xx, and 401 token refresh.
  */
 async function spotifyApiFetch(url, token, { seedId = null, type = 'playlist', maxRetries = 3 } = {}) {
+    if (Date.now() < _apiCooldownUntil) return { resp: null, token, rateLimited: true };
     let activeToken = token;
     let refreshedToken = false;
     let rateLimited = false;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (Date.now() < _apiCooldownUntil) return { resp: null, token: activeToken, rateLimited: true };
         let resp;
         try {
             resp = await fetchWithTimeout(url, {
@@ -198,15 +202,13 @@ async function spotifyApiFetch(url, token, { seedId = null, type = 'playlist', m
 
         if (resp.status === 429) {
             rateLimited = true;
-            if (attempt >= maxRetries) {
-                console.warn(`[Spotify] Rate limited (429) after ${maxRetries + 1} attempts`);
-                return { resp, token: activeToken, rateLimited: true };
-            }
-            const retryAfterHeader = resp.headers?.get?.('retry-after');
-            const waitMs = computeBackoffMs(attempt, retryAfterHeader, 1500, 15000);
-            console.warn(`[Spotify] Rate limited (429). Waiting ${waitMs}ms (attempt ${attempt + 1}/${maxRetries + 1})...`);
-            await _sleepImpl(waitMs);
-            continue;
+            const header = resp.headers?.get?.('retry-after');
+            const seconds = header == null ? NaN : Number(header);
+            const dateDelay = header ? Date.parse(header) - Date.now() : NaN;
+            const waitMs = Math.max(0, Number.isFinite(seconds) ? seconds * 1000 : Number.isFinite(dateDelay) ? dateDelay : 30000);
+            _apiCooldownUntil = Math.max(_apiCooldownUntil, Date.now() + waitMs);
+            console.warn('[Spotify] Rate limited (429); using fallback without waiting for API cooldown');
+            return { resp, token: activeToken, rateLimited: true };
         }
 
         if (resp.status >= 500 && attempt < maxRetries) {
@@ -279,14 +281,23 @@ async function fetchAllPlaylistPages(playlistId, token) {
     return { tracks: allTracks, totalExpected, incomplete, rateLimited };
 }
 
+async function getEmbedCollection(url) {
+    if (typeof _embedInfo.getDetails === 'function') {
+        const details = await _embedInfo.getDetails(url);
+        return { data: { name: details.preview?.title }, rawTracks: details.tracks };
+    }
+    const [data, rawTracks] = await Promise.all([_embedInfo.getData(url), _embedInfo.getTracks(url)]);
+    return { data, rawTracks };
+}
+
 async function getPlaylistTracks(playlistId) {
     return dedupeRequest(`playlist:${playlistId}`, async () => {
         try {
-            let apiRateLimited = false;
-            const token = await getSpotifyToken(playlistId, 'playlist');
+
+            const token = Date.now() < _apiCooldownUntil ? null : await getSpotifyToken(playlistId, 'playlist');
             if (token) {
                 const pageRes = await fetchAllPlaylistPages(playlistId, token);
-                apiRateLimited = pageRes.rateLimited;
+
                 if (pageRes.tracks.length > 0) {
                     let name = 'Spotify Playlist';
                     try {
@@ -307,10 +318,9 @@ async function getPlaylistTracks(playlistId) {
             // Fallback to embed scraper (Spotify embeds truncate large playlists ~50-100 tracks)
             console.warn('[Spotify] Falling back to embed scraper');
             const url = `https://open.spotify.com/playlist/${playlistId}`;
-            const data = await _embedInfo.getData(url);
-            const rawTracks = await _embedInfo.getTracks(url);
+            const { data, rawTracks } = await getEmbedCollection(url);
             const tracks = (rawTracks || []).filter(t => t && t.name);
-            const isIncomplete = Boolean(apiRateLimited || tracks.length >= 50);
+            const isIncomplete = true;
 
             return {
                 name: data?.name || 'Spotify Playlist',
@@ -328,8 +338,8 @@ async function getPlaylistTracks(playlistId) {
 async function getAlbumTracks(albumId) {
     return dedupeRequest(`album:${albumId}`, async () => {
         try {
-            let apiRateLimited = false;
-            const token = await getSpotifyToken(albumId, 'album');
+
+            const token = Date.now() < _apiCooldownUntil ? null : await getSpotifyToken(albumId, 'album');
             if (token) {
                 const allTracks = [];
                 let offset = 0;
@@ -348,7 +358,7 @@ async function getAlbumTracks(albumId) {
                         maxRetries: 2
                     });
                     activeToken = result.token;
-                    if (result.rateLimited) apiRateLimited = true;
+
                     const resp = result.resp;
 
                     if (!resp || !resp.ok) {
@@ -396,14 +406,13 @@ async function getAlbumTracks(albumId) {
             }
 
             const url = `https://open.spotify.com/album/${albumId}`;
-            const data = await _embedInfo.getData(url);
-            const rawTracks = await _embedInfo.getTracks(url);
+            const { data, rawTracks } = await getEmbedCollection(url);
             const tracks = (rawTracks || []).filter(t => t && t.name);
             return {
                 name: data?.name ? `${data.name} — ${data.artists?.[0]?.name || ''}` : 'Unknown Album',
                 tracks,
                 totalExpected: null,
-                incomplete: Boolean(apiRateLimited || tracks.length >= 50)
+                incomplete: true
             };
         } catch (err) {
             console.error('[Spotify] Error fetching album:', err.message);
@@ -415,7 +424,7 @@ async function getAlbumTracks(albumId) {
 async function getArtistTracks(artistId) {
     return dedupeRequest(`artist:${artistId}`, async () => {
         try {
-            const token = await getSpotifyToken(artistId, 'artist');
+            const token = Date.now() < _apiCooldownUntil ? null : await getSpotifyToken(artistId, 'artist');
             if (token) {
                 try {
                     let artistName = 'Unknown Artist';
@@ -476,7 +485,7 @@ async function getSingleTrack(trackId) {
     if (cached) return cached;
 
     try {
-        const token = await getSpotifyToken(trackId, 'track');
+        const token = Date.now() < _apiCooldownUntil ? null : await getSpotifyToken(trackId, 'track');
         if (token) {
             const res = await spotifyApiFetch(
                 `https://api.spotify.com/v1/tracks/${trackId}`,
@@ -509,6 +518,7 @@ function toSearchQuery(track) {
 }
 
 module.exports = {
+    apiCoolingDown,
     getPlaylistTracks,
     getAlbumTracks,
     getArtistTracks,

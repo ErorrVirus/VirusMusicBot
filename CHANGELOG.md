@@ -46,3 +46,7 @@
 - New commands: `/search`, `/artist`, `/volume`, `/seek`, `/autoplay`, `/clear`, `/247`, `/lyrics`, `/help`, `/ping`, `/stats`, `/settings`, `/playlist`.
 - Upgraded Now Playing embed with 10 interactive buttons across 2 rows.
 - Automated `node:test` test suite (`tests/*.test.js`) and syntax checker (`scripts/check-syntax.js`).
+
+## V3.2 — Fast playback startup
+
+See [V3.2 release notes](V3.2_RELEASE.md) for changes, tests and limitations.
