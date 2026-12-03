@@ -77,6 +77,7 @@ class MusicPlayer {
         this.isNewConnection = true;
         this._filtersInitialized = false;
         this._reconnectAttempts = 0;
+        this._disconnectRequested = false;
 
         // Timers & messages
         this.nowPlayingMessage = null;
@@ -236,10 +237,11 @@ class MusicPlayer {
     }
 
     async _connectLocked(retries = 2) {
-        if (this.isDestroyed()) throw new Error('Player is destroyed.');
+        if (this.isDestroyed() || this._disconnectRequested) throw new Error('Player connection cancelled.');
         this.state = PlayerState.CONNECTING;
         const startedAt = Date.now();
 
+        if (this.player) this.player.removeAllListeners();
         if (this.manager.shoukaku.connections.has(this.guildId)) {
             try {
                 await this.manager.shoukaku.leaveVoiceChannel(this.guildId);
@@ -248,7 +250,7 @@ class MusicPlayer {
 
         let lastErr;
         for (let attempt = 0; attempt <= retries; attempt++) {
-            if (this.isDestroyed()) throw new Error('Player destroyed during voice connect.');
+            if (this.isDestroyed() || this._disconnectRequested) throw new Error('Player connection cancelled.');
             try {
                 this.player = await this.manager.shoukaku.joinVoiceChannel({
                     guildId: this.guildId,
@@ -256,6 +258,7 @@ class MusicPlayer {
                     shardId: this._getShardId(),
                     deaf: true
                 });
+                if (this._disconnectRequested) throw new Error('Player connection cancelled.');
                 this.node = this.player.node || this.node;
                 this.voiceConnected = false;
                 this.isNewConnection = true;
@@ -279,6 +282,7 @@ class MusicPlayer {
                 try {
                     await this.manager.shoukaku.leaveVoiceChannel(this.guildId);
                 } catch (_) {}
+                if (this._disconnectRequested) throw lastErr;
                 if (attempt < retries) {
                     await new Promise(r => setTimeout(r, 800));
                 }
@@ -298,6 +302,7 @@ class MusicPlayer {
         shoukakuPlayer.removeAllListeners();
 
         shoukakuPlayer.on('update', (data) => {
+            if (this.player !== shoukakuPlayer || this._disconnectRequested) return;
             if (data?.state) {
                 this.voiceConnected = Boolean(data.state.connected);
                 if (typeof data.state.ping === 'number') {
@@ -440,6 +445,7 @@ class MusicPlayer {
 
         shoukakuPlayer.on('closed', (data) => {
             this.lock.runExclusive(this.guildId, async () => {
+                if (this.player !== shoukakuPlayer || this._disconnectRequested) return;
                 await this._handleVoiceClosedLocked(data);
             }).catch(err => logger.error('MusicPlayer', 'closed listener error', { guildId: this.guildId, err: err.message }));
         });
@@ -458,6 +464,10 @@ class MusicPlayer {
         this.manager.emit('playerClosed', this, data);
 
         // 4014 = kicked/disconnected or moved; verify voice channel state
+        if (code === 4022) {
+            await this._destroyLocked('Discord voice call terminated (4022)');
+            return;
+        }
         if (code === 4014) {
             const guild = this.client.guilds?.cache?.get(this.guildId);
             const meChannel = guild?.members?.me?.voice?.channelId;
@@ -479,7 +489,7 @@ class MusicPlayer {
         }
 
         // Transient Discord voice disconnect: attempt bounded recovery
-        if (data?.byRemote && this._reconnectAttempts < 2 && this.current) {
+        if (!this._disconnectRequested && data?.byRemote && this._reconnectAttempts < 2 && this.current) {
             this._reconnectAttempts += 1;
             logger.info('MusicPlayer', 'Attempting bounded voice reconnection', {
                 guildId: this.guildId,
@@ -503,11 +513,12 @@ class MusicPlayer {
         const cancelToken = this._idleTimerToken;
 
         const deadline = Date.now() + VOICE_READY_MAX_WAIT_MS;
-        while (Date.now() < deadline && !this.voiceConnected && !this.isDestroyed()) {
+        while (Date.now() < deadline && !this.voiceConnected && !this.isDestroyed() && !this._disconnectRequested) {
             // Abort if stop() or destroy() was called while we were polling
             if (this._idleTimerToken !== cancelToken) return;
             try {
                 const remote = await this.player.node?.rest?.getPlayer(this.guildId);
+                if (this._disconnectRequested || this.isDestroyed()) return;
                 if (remote?.state?.connected) {
                     this.voiceConnected = true;
                     if (typeof remote.state.ping === 'number') {
@@ -598,7 +609,7 @@ class MusicPlayer {
 
     async enqueueTracks(tracks, { playIfIdle = true, generation } = {}) {
         return this.lock.runExclusive(this.guildId, async () => {
-            if (this.isDestroyed() || (generation !== undefined && generation !== this.playRequestGeneration)) return { added: 0, rejected: tracks.length, cancelled: true };
+            if (this.isDestroyed() || this._disconnectRequested || (generation !== undefined && generation !== this.playRequestGeneration)) return { added: 0, rejected: tracks.length, cancelled: true };
             this._clearIdleTimer();
 
             const available = Math.max(0, this.maxQueueSize - this.queue.length);
@@ -610,6 +621,7 @@ class MusicPlayer {
                 await this._advanceQueueLocked();
             }
 
+            if (this._disconnectRequested) return { added: 0, rejected: tracks.length, cancelled: true };
             return { added: toAdd.length, truncated: tracks.length > toAdd.length };
         });
     }
@@ -629,7 +641,7 @@ class MusicPlayer {
     }
 
     async _startCurrentTrackLocked(options = {}) {
-        if (this.isDestroyed() || !this.current || !this.player) return;
+        if (this.isDestroyed() || this._disconnectRequested || !this.current || !this.player) return;
         const startEpoch = ++this._lockEpoch;
         this._clearIdleTimer();
         this.state = PlayerState.LOADING;
@@ -640,7 +652,7 @@ class MusicPlayer {
             try {
                 const resolved = await this.manager.resolver.resolveUnresolvedTrack(this.current, { maxTimeoutMs: 15000 });
                 this.lastResolveMs = Date.now() - resStart;
-                if (this.isDestroyed() || startEpoch !== this._lockEpoch) return;
+                if (this.isDestroyed() || this._disconnectRequested || startEpoch !== this._lockEpoch) return;
                 if (!resolved || !resolved.encoded) {
                     logger.warn('MusicPlayer', 'JIT track resolution returned no match', {
                         guildId: this.guildId,
@@ -660,7 +672,7 @@ class MusicPlayer {
                 this.current = resolved;
             } catch (err) {
                 this.lastResolveMs = Date.now() - resStart;
-                if (this.isDestroyed() || startEpoch !== this._lockEpoch) return;
+                if (this.isDestroyed() || this._disconnectRequested || startEpoch !== this._lockEpoch) return;
                 logger.error('MusicPlayer', 'JIT resolve error', {
                     guildId: this.guildId,
                     title: getTrackTitle(this.current),
@@ -681,7 +693,7 @@ class MusicPlayer {
         if (this.isNewConnection) {
             this.isNewConnection = false;
             await this._waitForVoiceReady();
-            if (this.isDestroyed() || startEpoch !== this._lockEpoch) return;
+            if (this.isDestroyed() || this._disconnectRequested || startEpoch !== this._lockEpoch) return;
         }
 
         const attemptId = this._nextAttemptId();
@@ -1000,6 +1012,8 @@ class MusicPlayer {
     }
 
     async destroy(reason = 'Unknown') {
+        this._disconnectRequested = true;
+        this.playRequestGeneration += 1;
         return this.lock.runExclusive(this.guildId, () => this._destroyLocked(reason));
     }
 
@@ -1037,7 +1051,7 @@ class MusicPlayer {
 
         this.player = null;
         this.state = PlayerState.DESTROYED;
-        this.manager.players.delete(this.guildId);
+        if (this.manager.players.get(this.guildId) === this) this.manager.players.delete(this.guildId);
     }
 }
 

@@ -1,3 +1,11 @@
+# V3.3.1 — voice lifecycle release candidate
+
+- Coalesce concurrent voice joins per guild.
+- Cancel pending playback on disconnect; prevent stale teardown from deleting replacement players.
+- Treat voice close 4022 as terminal rather than racing a reconnect.
+- Retain V3.3 dashboard, recovery and ws 8.23.1 lockfile.
+- Live audio acceptance pending.
+
 # Changelog
 
 ## [3.0.1] - 2026-11-25 (Final Production Readiness Verification)

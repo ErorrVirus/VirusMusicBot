@@ -13,6 +13,7 @@ class MusicManager extends EventEmitter {
         super();
         this.client = client;
         this.players = new Map();
+        this._pendingConnections = new Map();
         this.db = options.db || new DatabaseService();
         this.metrics = {
             playbackFailures: 0,
@@ -181,38 +182,43 @@ class MusicManager extends EventEmitter {
     }
 
     async createPlayer(options) {
-        let player = this.players.get(options.guildId);
-        if (player && player.isDestroyed()) {
-            this.players.delete(options.guildId);
-            player = null;
+        if (this._shuttingDown) throw new Error('Music system is shutting down.');
+        const id = options.guildId;
+        const pending = this._pendingConnections.get(id);
+        if (pending) {
+            const existing = await pending;
+            if (existing._disconnectRequested || existing.isDestroyed() || existing.voiceId !== options.voiceId) throw new Error('Voice connection changed; retry.');
+            return existing;
         }
-
-        if (!player) {
-            const node = this.getActiveNode();
-            if (!node) throw new Error('No Lavalink nodes available.');
-
-            player = new MusicPlayer(this, node, options);
-            this.players.set(options.guildId, player);
+        let player = this.players.get(id);
+        if (player && (player.isDestroyed() || player._disconnectRequested)) throw new Error('Voice session is closing; retry shortly.');
+        if (player) {
+            if (player.voiceId !== options.voiceId) throw new Error('Already connected to another voice channel.');
+            player.textId = options.textId;
+            return player;
+        }
+        const node = this.getActiveNode();
+        if (!node || node.state !== 1) throw new Error('No ready Lavalink nodes available.');
+        player = new MusicPlayer(this, node, options);
+        this.players.set(id, player);
+        const connection = (async () => {
             try {
                 await player.connect();
+                if (player._disconnectRequested) throw new Error('Voice connection cancelled.');
+                return player;
             } catch (err) {
-                this.players.delete(options.guildId);
+                await player.destroy('Connection failed or cancelled');
                 throw err;
             }
-        } else {
-            player.textId = options.textId;
-        }
-
-        return player;
+        })();
+        this._pendingConnections.set(id, connection);
+        try { return await connection; }
+        finally { if (this._pendingConnections.get(id) === connection) this._pendingConnections.delete(id); }
     }
 
     getPlayer(guildId) {
         const player = this.players.get(guildId);
-        if (player && player.isDestroyed()) {
-            this.players.delete(guildId);
-            return undefined;
-        }
-        return player;
+        return player && !player.isDestroyed() ? player : undefined;
     }
 
     async resolve(query, requester) {

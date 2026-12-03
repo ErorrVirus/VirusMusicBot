@@ -318,3 +318,53 @@ describe('MusicPlayer State Machine, Concurrency, Recovery & Multi-Guild Isolati
         db.close();
     });
 });
+
+it('coalesces simultaneous joins and rejects a competing channel', async () => {
+    const { manager, fakeShoukaku, db } = createFakeEnvironment();
+    const original = fakeShoukaku.joinVoiceChannel;
+    let joins = 0;
+    fakeShoukaku.joinVoiceChannel = async opts => { joins++; await new Promise(r => setTimeout(r, 20)); return original(opts); };
+    const opts = { guildId: 'race', textId: 't', voiceId: 'v' };
+    const a = manager.createPlayer(opts);
+    const b = manager.createPlayer(opts);
+    const c = assert.rejects(manager.createPlayer({...opts, voiceId:'other'}), /changed/);
+    assert.equal(await a, await b);
+    await c;
+    assert.equal(joins, 1);
+    await manager.shutdown(); db.close();
+});
+
+it('manual disconnect during pending join cancels retries and cleans up before replacement', async () => {
+    const { manager, fakeShoukaku, fakeClient, db } = createFakeEnvironment();
+    const original = fakeShoukaku.joinVoiceChannel;
+    let release, entered, joins = 0;
+    const started = new Promise(r => { entered = r; });
+    const gate = new Promise(r => { release = r; });
+    fakeShoukaku.joinVoiceChannel = async opts => { joins++; entered(); await gate; return original(opts); };
+    const opts = { guildId:'cancel', textId:'t', voiceId:'v' };
+    const first = assert.rejects(manager.createPlayer(opts), /cancelled/);
+    await started;
+    const old = manager.getPlayer('cancel');
+    const disconnect = voiceStateUpdate.execute({id:'bot_1',channelId:'v',guild:{id:'cancel'}},{id:'bot_1',channelId:null,guild:{id:'cancel'}},fakeClient);
+    const second = assert.rejects(manager.createPlayer(opts), /cancelled/);
+    release(); await Promise.all([first, second, disconnect]);
+    assert.equal(joins,1); assert.equal(old.isDestroyed(),true);
+    assert.equal(fakeShoukaku.connections.has('cancel'),false);
+    const replacement = await manager.createPlayer(opts);
+    assert.notEqual(replacement,old); assert.equal(joins,2);
+    await old.destroy(); assert.equal(manager.getPlayer('cancel'),replacement);
+    await manager.shutdown(); db.close();
+});
+
+it('terminated call 4022 does not start a competing voice reconnect', async () => {
+    const { manager, fakeShoukaku, shoukakuPlayers, db } = createFakeEnvironment();
+    const original = fakeShoukaku.joinVoiceChannel;
+    let joins=0;
+    fakeShoukaku.joinVoiceChannel = async opts => { joins++; return original(opts); };
+    const p = await manager.createPlayer({guildId:'terminated',textId:'t',voiceId:'v'});
+    await p.enqueueTracks([makeTrack('x')]);
+    shoukakuPlayers.get('terminated').emit('closed',{code:4022,byRemote:true});
+    await p.lock.runExclusive(p.guildId, async()=>{});
+    assert.equal(joins,1); assert.equal(p.isDestroyed(),true);
+    await manager.shutdown(); db.close();
+});
