@@ -508,22 +508,22 @@ class MusicPlayer {
             if (this._idleTimerToken !== cancelToken) return;
             try {
                 const remote = await this.player.node?.rest?.getPlayer(this.guildId);
-                if (remote?.voice?.connected) {
+                if (remote?.state?.connected) {
                     this.voiceConnected = true;
-                    if (typeof remote.voice.ping === 'number') {
-                        this.voicePing = remote.voice.ping;
+                    if (typeof remote.state.ping === 'number') {
+                        this.voicePing = remote.state.ping;
                     }
                     break;
                 }
             } catch (_) {
-                // Player may not yet exist on Lavalink REST before first update
-                break;
+                // A transient missing player is not proof that voice is ready.
+                // Keep polling until the readiness deadline.
             }
             await new Promise(r => setTimeout(r, VOICE_READY_POLL_MS));
         }
 
         if (!this.voiceConnected) {
-            logger.debug('MusicPlayer', 'Voice ready check timed out / cancelled; starting anyway', {
+            logger.warn('MusicPlayer', 'Voice ready check timed out / cancelled; starting anyway', {
                 guildId: this.guildId,
                 waitedMs: VOICE_READY_MAX_WAIT_MS
             });
@@ -708,12 +708,12 @@ class MusicPlayer {
         if (!this._filtersInitialized) {
             playerOptions.volume = this.volume;
             playerOptions.filters = buildLavalinkFilters(this.preset);
-            this._filtersInitialized = true;
         }
 
         const playCallStart = Date.now();
         try {
             await this.player.update(playerOptions, false);
+            if (playerOptions.filters) this._filtersInitialized = true;
             this.lastPlayStartMs = Date.now() - playCallStart;
             this._recordAutoplaySeed(this.current);
             this.lastPlayedTrack = this.current;

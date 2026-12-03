@@ -56,7 +56,7 @@ function createFakeEnvironment() {
             uptime: 60000
         },
         rest: {
-            getPlayer: async () => ({ voice: { connected: true, ping: 18 } }),
+            getPlayer: async () => ({ state: { connected: true, ping: 18 } }),
             resolve: async () => ({ loadType: 'empty', data: {} })
         },
         disconnect: () => {}

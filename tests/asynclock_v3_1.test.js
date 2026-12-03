@@ -258,7 +258,7 @@ describe('AsyncLock Concurrency & Timeout Corrections (V3.1)', () => {
             state: 1,
             stats: { players: 0, playingPlayers: 0 },
             rest: {
-                getPlayer: async () => ({ voice: { connected: true, ping: 15 } }),
+                getPlayer: async () => ({ state: { connected: true, ping: 15 } }),
                 resolve: async () => ({ loadType: 'empty', data: {} })
             },
             disconnect: () => {}
